@@ -1,8 +1,11 @@
 package client
 
 import (
+	"bufio"
 	"context"
+	"crypto/tls"
 	dsprotocol "ds2api/internal/deepseek/protocol"
+	"encoding/base64"
 	"fmt"
 	"net"
 	"net/http"
@@ -69,8 +72,94 @@ func proxyCacheKey(proxyCfg config.Proxy) string {
 	}, "|")
 }
 
+// httpConnectDialContext builds a dialer that tunnels through an HTTP/HTTPS
+// proxy using the CONNECT method (RFC 7231 §4.3.6). For "https" the upstream
+// connection to the proxy server is wrapped in TLS; for "http" it is plaintext.
+// The proxy address is resolved by the proxy itself, so the target host:port is
+// forwarded verbatim (mirrors the socks5h behaviour).
+func httpConnectDialContext(proxyCfg config.Proxy) (trans.DialContextFunc, error) {
+	proxyAddr := net.JoinHostPort(proxyCfg.Host, strconv.Itoa(proxyCfg.Port))
+	isTLS := proxyCfg.Type == "https"
+
+	var authHeader string
+	if proxyCfg.Username != "" || proxyCfg.Password != "" {
+		cred := proxyCfg.Username + ":" + proxyCfg.Password
+		authHeader = "Proxy-Authorization: Basic " + base64.StdEncoding.EncodeToString([]byte(cred)) + "\r\n"
+	}
+
+	forward := &net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}
+
+	return func(ctx context.Context, network, address string) (net.Conn, error) {
+		rawConn, err := forward.DialContext(ctx, network, proxyAddr)
+		if err != nil {
+			return nil, err
+		}
+
+		// Apply a deadline for the CONNECT handshake only; the transport will
+		// take over timeouts for the subsequent request.
+		handshakeDeadline := time.Now().Add(15 * time.Second)
+		if deadline, ok := ctx.Deadline(); ok && deadline.Before(handshakeDeadline) {
+			handshakeDeadline = deadline
+		}
+		_ = rawConn.SetDeadline(handshakeDeadline)
+
+		var conn net.Conn = rawConn
+		if isTLS {
+			conn = tls.Client(rawConn, &tls.Config{ServerName: proxyCfg.Host})
+		}
+
+		reqLine := "CONNECT " + address + " HTTP/1.1\r\nHost: " + address + "\r\n" + authHeader + "\r\n"
+		if _, err := conn.Write([]byte(reqLine)); err != nil {
+			conn.Close()
+			return nil, fmt.Errorf("http proxy write: %w", err)
+		}
+
+		br := bufio.NewReader(conn)
+		resp, err := http.ReadResponse(br, &http.Request{Method: http.MethodConnect})
+		if err != nil {
+			conn.Close()
+			return nil, fmt.Errorf("http proxy read: %w", err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			conn.Close()
+			return nil, fmt.Errorf("http proxy CONNECT failed: %s", resp.Status)
+		}
+
+		// Clear the handshake deadline; hand the live tunnel back to the transport.
+		_ = conn.SetDeadline(time.Time{})
+		if br.Buffered() > 0 {
+			// The proxy should not pipeline data after a CONNECT 200, but keep any
+			// buffered bytes visible to the caller via a prefix reader.
+			return &bufferedConn{r: br, Conn: conn}, nil
+		}
+		return conn, nil
+	}, nil
+}
+
+// bufferedConn lets a bufio.Reader's already-read bytes be consumed before the
+// underlying connection, in the rare case a proxy pipelines data after CONNECT.
+type bufferedConn struct {
+	r  *bufio.Reader
+	net.Conn
+}
+
+func (b *bufferedConn) Read(p []byte) (int, error) {
+	if b.r.Buffered() > 0 {
+		return b.r.Read(p)
+	}
+	return b.Conn.Read(p)
+}
+
 func proxyDialContext(proxyCfg config.Proxy) (trans.DialContextFunc, error) {
 	proxyCfg = config.NormalizeProxy(proxyCfg)
+
+	// HTTP/HTTPS proxies tunnel via CONNECT instead of SOCKS5.
+	switch proxyCfg.Type {
+	case "http", "https":
+		return httpConnectDialContext(proxyCfg)
+	}
+
 	var authCfg *proxy.Auth
 	if proxyCfg.Username != "" || proxyCfg.Password != "" {
 		authCfg = &proxy.Auth{User: proxyCfg.Username, Password: proxyCfg.Password}
