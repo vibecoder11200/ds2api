@@ -9,6 +9,9 @@ func ValidateConfig(c Config) error {
 	if err := ValidateProxyConfig(c.Proxies); err != nil {
 		return err
 	}
+	if err := ValidateProxyGroupConfig(c.ProxyGroups); err != nil {
+		return err
+	}
 	if err := ValidateAdminConfig(c.Admin); err != nil {
 		return err
 	}
@@ -28,6 +31,9 @@ func ValidateConfig(c Config) error {
 		return err
 	}
 	if err := ValidateAccountProxyReferences(c.Accounts, c.Proxies); err != nil {
+		return err
+	}
+	if err := ValidateAccountProxyGroupReferences(c.Accounts, c.ProxyGroups); err != nil {
 		return err
 	}
 	return nil
@@ -74,6 +80,59 @@ func ValidateAccountProxyReferences(accounts []Account, proxies []Proxy) error {
 		}
 		if _, ok := ids[proxyID]; !ok {
 			return fmt.Errorf("account proxy_id references unknown proxy: %s", proxyID)
+		}
+	}
+	return nil
+}
+
+func ValidateProxyGroupConfig(groups []ProxyGroup) error {
+	seen := make(map[string]struct{}, len(groups))
+	for _, group := range groups {
+		group = NormalizeProxyGroup(group)
+		if err := ValidateTrimmedString("proxy_groups.id", group.ID, true); err != nil {
+			return err
+		}
+		switch group.Strategy {
+		case "round-robin", "random", "failover":
+		default:
+			return fmt.Errorf("proxy_groups.strategy must be one of round-robin, random, failover")
+		}
+		if len(group.ProxyIDs) == 0 {
+			return fmt.Errorf("proxy_groups.proxy_ids cannot be empty (group %s)", group.ID)
+		}
+		if err := ValidateIntRange("proxy_groups.sticky", group.Sticky, 1, 1000, false); err != nil {
+			return err
+		}
+		if group.Strategy == "round-robin" && group.Sticky == 0 {
+			group.Sticky = 1
+		}
+		if _, ok := seen[group.ID]; ok {
+			return fmt.Errorf("duplicate proxy_group id: %s", group.ID)
+		}
+		seen[group.ID] = struct{}{}
+	}
+	return nil
+}
+
+func ValidateAccountProxyGroupReferences(accounts []Account, groups []ProxyGroup) error {
+	if len(accounts) == 0 {
+		return nil
+	}
+	ids := make(map[string]struct{}, len(groups))
+	for _, group := range groups {
+		ids[NormalizeProxyGroup(group).ID] = struct{}{}
+	}
+	for _, acc := range accounts {
+		mode := strings.ToLower(strings.TrimSpace(acc.ProxyMode))
+		groupID := strings.TrimSpace(acc.ProxyGroupID)
+		if mode != "group" {
+			continue
+		}
+		if groupID == "" {
+			return fmt.Errorf("account proxy_mode=group requires proxy_group_id")
+		}
+		if _, ok := ids[groupID]; !ok {
+			return fmt.Errorf("account proxy_group_id references unknown proxy group: %s", groupID)
 		}
 	}
 	return nil

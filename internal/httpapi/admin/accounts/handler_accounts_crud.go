@@ -59,16 +59,18 @@ func (h *Handler) listAccounts(w http.ResponseWriter, r *http.Request) {
 		testStatus, _ := h.Store.AccountTestStatus(acc.Identifier())
 		token := strings.TrimSpace(acc.Token)
 		items = append(items, map[string]any{
-			"identifier":    acc.Identifier(),
-			"name":          acc.Name,
-			"remark":        acc.Remark,
-			"email":         acc.Email,
-			"mobile":        acc.Mobile,
-			"proxy_id":      acc.ProxyID,
-			"has_password":  acc.Password != "",
-			"has_token":     token != "",
-			"token_preview": maskSecretPreview(token),
-			"test_status":   testStatus,
+			"identifier":     acc.Identifier(),
+			"name":           acc.Name,
+			"remark":         acc.Remark,
+			"email":          acc.Email,
+			"mobile":         acc.Mobile,
+			"proxy_id":       acc.ProxyID,
+			"proxy_mode":     acc.ProxyMode,
+			"proxy_group_id": acc.ProxyGroupID,
+			"has_password":   acc.Password != "",
+			"has_token":      token != "",
+			"token_preview":  maskSecretPreview(token),
+			"test_status":    testStatus,
 		})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"items": items, "total": total, "page": page, "page_size": pageSize, "total_pages": totalPages})
@@ -87,6 +89,9 @@ func (h *Handler) addAccount(w http.ResponseWriter, r *http.Request) {
 			if _, ok := findProxyByID(*c, acc.ProxyID); !ok {
 				return fmt.Errorf("代理不存在")
 			}
+		}
+		if err := config.ValidateAccountProxyGroupReferences([]config.Account{acc}, c.ProxyGroups); err != nil {
+			return err
 		}
 		mobileKey := config.CanonicalMobileKey(acc.Mobile)
 		for _, a := range c.Accounts {
@@ -121,6 +126,8 @@ func (h *Handler) updateAccount(w http.ResponseWriter, r *http.Request) {
 	}
 	name, nameOK := fieldStringOptional(req, "name")
 	remark, remarkOK := fieldStringOptional(req, "remark")
+	proxyMode, proxyModeOK := fieldStringOptional(req, "proxy_mode")
+	proxyGroupID, proxyGroupIDOK := fieldStringOptional(req, "proxy_group_id")
 
 	err := h.Store.Update(func(c *config.Config) error {
 		for i, acc := range c.Accounts {
@@ -133,7 +140,13 @@ func (h *Handler) updateAccount(w http.ResponseWriter, r *http.Request) {
 			if remarkOK {
 				c.Accounts[i].Remark = remark
 			}
-			return nil
+			if proxyModeOK {
+				c.Accounts[i].ProxyMode = proxyMode
+			}
+			if proxyGroupIDOK {
+				c.Accounts[i].ProxyGroupID = proxyGroupID
+			}
+			return config.ValidateAccountProxyGroupReferences(c.Accounts, c.ProxyGroups)
 		}
 		return newRequestError("账号不存在")
 	})

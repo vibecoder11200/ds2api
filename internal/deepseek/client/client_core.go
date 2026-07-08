@@ -22,8 +22,8 @@ type Client struct {
 	capture    *devcapture.Store
 	regular    trans.Doer
 	stream     trans.Doer
-	fallback   *http.Client
-	fallbackS  *http.Client
+	fallback   trans.Doer
+	fallbackS  trans.Doer
 	maxRetries int
 
 	proxyClientsMu sync.RWMutex

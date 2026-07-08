@@ -23,8 +23,8 @@ import (
 type requestClients struct {
 	regular   trans.Doer
 	stream    trans.Doer
-	fallback  *http.Client
-	fallbackS *http.Client
+	fallback  trans.Doer
+	fallbackS trans.Doer
 }
 
 type hostLookupFunc func(ctx context.Context, network, host string) ([]string, error)
@@ -223,6 +223,16 @@ func (c *Client) requestClientsForAuth(ctx context.Context, a *auth.RequestAuth)
 }
 
 func (c *Client) requestClientsForAccount(acc config.Account) requestClients {
+	// Proxy group rotation takes precedence over a single fixed proxy.
+	mode := strings.ToLower(strings.TrimSpace(acc.ProxyMode))
+	if mode == "group" {
+		return c.requestClientsForGroup(acc)
+	}
+	if mode == "none" {
+		return c.defaultRequestClients()
+	}
+
+	// "fixed" or empty (legacy) → use the single ProxyID as before.
 	proxyCfg, ok := c.resolveProxyForAccount(acc)
 	if !ok {
 		return c.defaultRequestClients()
@@ -256,6 +266,134 @@ func (c *Client) requestClientsForAccount(acc config.Account) requestClients {
 	c.proxyClients[key] = bundle
 	c.proxyClientsMu.Unlock()
 	return bundle
+}
+
+// requestClientsForGroup resolves the account's proxy group into a rotating
+// bundle. Each proxy in the group is built + cached as its own requestClients
+// (reusing the same proxyClients cache as fixed proxies), then the 4 transport
+// fields are wrapped in a rotatingDoer that picks one per request by strategy.
+func (c *Client) requestClientsForGroup(acc config.Account) requestClients {
+	group, ok := c.resolveProxyGroupForAccount(acc)
+	if !ok || len(group.ProxyIDs) == 0 {
+		return c.defaultRequestClients()
+	}
+
+	// Build (or fetch from cache) one requestClients per proxy in the group.
+	members := make([]requestClients, 0, len(group.ProxyIDs))
+	for _, pid := range group.ProxyIDs {
+		proxyCfg, found := c.resolveProxyByID(pid)
+		if !found {
+			config.Logger.Warn("[proxy-group] skipping unknown proxy in group", "proxy_id", pid, "group_id", group.ID)
+			continue
+		}
+		// Reuse the per-proxy cache so a proxy shared by a fixed account and a
+		// group shares the same dialers.
+		key := proxyCacheKey(proxyCfg)
+		c.proxyClientsMu.RLock()
+		bundle, cached := c.proxyClients[key]
+		c.proxyClientsMu.RUnlock()
+		if !cached {
+			dialContext, err := proxyDialContext(proxyCfg)
+			if err != nil {
+				config.Logger.Warn("[proxy-group] build dialer failed", "proxy_id", pid, "error", err)
+				continue
+			}
+			bundle = requestClients{
+				regular:   trans.NewWithDialContext(60*time.Second, dialContext),
+				stream:    trans.NewWithDialContext(0, dialContext),
+				fallback:  trans.NewFallbackClient(60*time.Second, dialContext),
+				fallbackS: trans.NewFallbackClient(0, dialContext),
+			}
+			c.proxyClientsMu.Lock()
+			if c.proxyClients == nil {
+				c.proxyClients = make(map[string]requestClients)
+			}
+			c.proxyClients[key] = bundle
+			c.proxyClientsMu.Unlock()
+		}
+		members = append(members, bundle)
+	}
+	if len(members) == 0 {
+		return c.defaultRequestClients()
+	}
+	if len(members) == 1 {
+		return members[0]
+	}
+
+	sticky := group.Sticky
+	if sticky < 1 {
+		sticky = 1
+	}
+	// All four requestClients fields are trans.Doer now, so the same rotatingDoer
+	// wraps regular/stream/fallback/fallbackS uniformly.
+	mk := func(kind string) trans.Doer {
+		var ds []trans.Doer
+		for _, m := range members {
+			var d trans.Doer
+			switch kind {
+			case "regular":
+				d = m.regular
+			case "stream":
+				d = m.stream
+			case "fallback":
+				d = m.fallback
+			case "fallbackS":
+				d = m.fallbackS
+			}
+			if d != nil {
+				ds = append(ds, d)
+			}
+		}
+		if len(ds) == 0 {
+			return nil
+		}
+		return newRotatingDoer(ds, group.Strategy, sticky)
+	}
+	rg := mk("regular")
+	if rg == nil {
+		return members[0]
+	}
+	return requestClients{
+		regular:   rg,
+		stream:    mk("stream"),
+		fallback:  mk("fallback"),
+		fallbackS: mk("fallbackS"),
+	}
+}
+
+// resolveProxyGroupForAccount looks up the account's proxy group in the current
+// config snapshot.
+func (c *Client) resolveProxyGroupForAccount(acc config.Account) (config.ProxyGroup, bool) {
+	if c == nil || c.Store == nil {
+		return config.ProxyGroup{}, false
+	}
+	groupID := strings.TrimSpace(acc.ProxyGroupID)
+	if groupID == "" {
+		return config.ProxyGroup{}, false
+	}
+	snap := c.Store.Snapshot()
+	for _, g := range snap.ProxyGroups {
+		g = config.NormalizeProxyGroup(g)
+		if g.ID == groupID {
+			return g, true
+		}
+	}
+	return config.ProxyGroup{}, false
+}
+
+// resolveProxyByID finds a single proxy by id in the config snapshot.
+func (c *Client) resolveProxyByID(proxyID string) (config.Proxy, bool) {
+	if c == nil || c.Store == nil {
+		return config.Proxy{}, false
+	}
+	snap := c.Store.Snapshot()
+	for _, p := range snap.Proxies {
+		p = config.NormalizeProxy(p)
+		if p.ID == proxyID {
+			return p, true
+		}
+	}
+	return config.Proxy{}, false
 }
 
 func applyProxyConnectivityHeaders(req *http.Request) {

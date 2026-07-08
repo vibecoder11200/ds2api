@@ -162,12 +162,14 @@ func toAccount(m map[string]any) config.Account {
 	email := fieldString(m, "email")
 	mobile := config.NormalizeMobileForStorage(fieldString(m, "mobile"))
 	return config.Account{
-		Name:     fieldString(m, "name"),
-		Remark:   fieldString(m, "remark"),
-		Email:    email,
-		Mobile:   mobile,
-		Password: fieldString(m, "password"),
-		ProxyID:  fieldString(m, "proxy_id"),
+		Name:         fieldString(m, "name"),
+		Remark:       fieldString(m, "remark"),
+		Email:        email,
+		Mobile:       mobile,
+		Password:     fieldString(m, "password"),
+		ProxyID:      fieldString(m, "proxy_id"),
+		ProxyGroupID: fieldString(m, "proxy_group_id"),
+		ProxyMode:    fieldString(m, "proxy_mode"),
 	}
 }
 

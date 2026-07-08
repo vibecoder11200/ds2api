@@ -12,6 +12,7 @@ type Config struct {
 	APIKeys           []APIKey                `json:"api_keys,omitempty"`
 	Accounts          []Account               `json:"accounts,omitempty"`
 	Proxies           []Proxy                 `json:"proxies,omitempty"`
+	ProxyGroups       []ProxyGroup            `json:"proxy_groups,omitempty"`
 	ModelAliases      map[string]string       `json:"model_aliases,omitempty"`
 	Admin             AdminConfig             `json:"admin,omitempty"`
 	Runtime           RuntimeConfig           `json:"runtime,omitempty"`
@@ -27,13 +28,15 @@ type Config struct {
 }
 
 type Account struct {
-	Name     string `json:"name,omitempty"`
-	Remark   string `json:"remark,omitempty"`
-	Email    string `json:"email,omitempty"`
-	Mobile   string `json:"mobile,omitempty"`
-	Password string `json:"password,omitempty"`
-	Token    string `json:"token,omitempty"`
-	ProxyID  string `json:"proxy_id,omitempty"`
+	Name         string `json:"name,omitempty"`
+	Remark       string `json:"remark,omitempty"`
+	Email        string `json:"email,omitempty"`
+	Mobile       string `json:"mobile,omitempty"`
+	Password     string `json:"password,omitempty"`
+	Token        string `json:"token,omitempty"`
+	ProxyID      string `json:"proxy_id,omitempty"`
+	ProxyGroupID string `json:"proxy_group_id,omitempty"`
+	ProxyMode    string `json:"proxy_mode,omitempty"` // none|fixed|group
 }
 
 type APIKey struct {
@@ -71,6 +74,41 @@ func NormalizeProxy(p Proxy) Proxy {
 func StableProxyID(p Proxy) string {
 	sum := sha1.Sum([]byte(strings.ToLower(strings.TrimSpace(p.Type)) + "|" + strings.ToLower(strings.TrimSpace(p.Host)) + "|" + fmt.Sprintf("%d", p.Port) + "|" + strings.TrimSpace(p.Username)))
 	return "proxy_" + hex.EncodeToString(sum[:6])
+}
+
+// ProxyGroup is a named, ordered list of proxies rotated by Strategy on each
+// request. Accounts reference a group via ProxyGroupID (with ProxyMode="group").
+type ProxyGroup struct {
+	ID       string   `json:"id,omitempty"`
+	Name     string   `json:"name,omitempty"`
+	ProxyIDs []string `json:"proxy_ids,omitempty"`
+	Strategy string   `json:"strategy,omitempty"` // round-robin|random|failover
+	Sticky   int      `json:"sticky,omitempty"`   // requests before rotating (round-robin only)
+}
+
+func NormalizeProxyGroup(g ProxyGroup) ProxyGroup {
+	g.ID = strings.TrimSpace(g.ID)
+	g.Name = strings.TrimSpace(g.Name)
+	g.Strategy = strings.ToLower(strings.TrimSpace(g.Strategy))
+	cleaned := make([]string, 0, len(g.ProxyIDs))
+	for _, id := range g.ProxyIDs {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			continue
+		}
+		cleaned = append(cleaned, id)
+	}
+	g.ProxyIDs = cleaned
+	if g.ID == "" {
+		g.ID = StableProxyGroupID(g)
+	}
+	return g
+}
+
+func StableProxyGroupID(g ProxyGroup) string {
+	joined := strings.ToLower(strings.TrimSpace(g.Name)) + "|" + strings.Join(g.ProxyIDs, ",") + "|" + strings.ToLower(strings.TrimSpace(g.Strategy))
+	sum := sha1.Sum([]byte(joined))
+	return "pgroup_" + hex.EncodeToString(sum[:6])
 }
 
 func (c *Config) ClearAccountTokens() {
